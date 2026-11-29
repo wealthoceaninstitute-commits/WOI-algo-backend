@@ -29,6 +29,7 @@ from typing import Optional
 
 API_BASE  = "https://apiconnect.angelbroking.com"
 TIMEOUT   = 20.0
+FULL_QUOTE_TIMEOUT = 30.0  # FULL quotes for 50 stocks can be slow just before market open
 BATCH_SIZE = 50  # Angel One max per LTP request
 
 
@@ -234,14 +235,29 @@ async def angel_fetch_full_quote(
             "exchangeTokens": {exchange: batch},
         }
 
-        async with httpx.AsyncClient(
-            headers=_headers(jwt_token, api_key, client_id),
-            timeout=TIMEOUT,
-        ) as c:
-            resp = await c.post(
-                f"{API_BASE}/rest/secure/angelbroking/market/v1/quote/",
-                json=body,
-            )
+        # Retry each batch up to 3 times on timeout / network error, so one slow
+        # reply from Angel One no longer kills the whole day's run (27-Nov crash).
+        resp = None
+        for attempt in range(1, 4):
+            try:
+                async with httpx.AsyncClient(
+                    headers=_headers(jwt_token, api_key, client_id),
+                    timeout=FULL_QUOTE_TIMEOUT,
+                ) as c:
+                    resp = await c.post(
+                        f"{API_BASE}/rest/secure/angelbroking/market/v1/quote/",
+                        json=body,
+                    )
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                print(f"[angel_one] FULL batch {i // BATCH_SIZE + 1} attempt {attempt}/3 failed: "
+                      f"{type(e).__name__} — retrying in {attempt * 2}s")
+                resp = None
+                await asyncio.sleep(attempt * 2)
+
+        if resp is None:
+            print(f"[angel_one] FULL batch {i // BATCH_SIZE + 1} skipped after 3 failed attempts")
+            continue
 
         if resp.status_code != 200:
             print(f"[angel_one] FULL {resp.status_code}: {resp.text[:200]}")

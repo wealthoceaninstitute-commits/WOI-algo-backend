@@ -2422,7 +2422,14 @@ async def run_daily_algo():
 
         if existing < len(combined_universe) * 0.9:
             print(f"[algo] Fetching prev close LTP for {len(combined_universe)} stocks...")
-            saved = await _fetch_and_save_prev_close(jwt, api_key, master_client_id, combined_universe, db)
+            # Non-fatal: the 9:12:30 scan replaces this provisional prev close with the
+            # official one anyway, so a failure here must not stop the day's trading.
+            try:
+                saved = await _fetch_and_save_prev_close(jwt, api_key, master_client_id, combined_universe, db)
+            except Exception as e:
+                print(f"[algo] STEP 1 failed ({type(e).__name__}: {e}) — continuing; "
+                      f"9:12:30 scan will fill the official prev close")
+                saved = 0
             print(f"[algo] Prev close snapshot: {saved}/{len(combined_universe)} stocks saved")
             if saved < len(combined_universe) * 0.9:
                 print(f"[algo] WARNING: Only {saved} of {len(combined_universe)} returned LTP")
