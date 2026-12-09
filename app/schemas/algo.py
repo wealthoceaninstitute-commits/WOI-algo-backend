@@ -22,6 +22,7 @@ class AlgoStrategyRequest(BaseModel):
 
     # Risk
     risk_per_trade: float = Field(400.0, ge=50.0, le=100000.0)
+    risk_multiplier: float = Field(1.0, ge=0.1, le=10.0)   # per client, set by master only
 
     # Entry
     entry_buffer_pct: float = Field(0.004, ge=0.001, le=0.05)
@@ -114,6 +115,7 @@ class AlgoStrategyResponse(AlgoStrategyRequest):
             max_stocks_per_day=I(m.max_stocks_per_day, 5),
             live_scan_seconds=I(m.live_scan_seconds, 60),
             risk_per_trade=F(m.risk_per_trade, 400.0),
+            risk_multiplier=F(getattr(m, "risk_multiplier", None), 1.0),
             entry_buffer_pct=F(m.entry_buffer_pct, 0.004),
             sl_pct=F(m.sl_pct, 0.004),
             entry_reference=S(m.entry_reference, "close"),
