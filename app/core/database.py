@@ -49,6 +49,7 @@ def create_tables():
             conn.execute(text("ALTER TABLE algo_stocks ADD COLUMN IF NOT EXISTS live_status VARCHAR"))
             conn.execute(text("ALTER TABLE algo_stocks ADD COLUMN IF NOT EXISTS live_entry_price NUMERIC(10,2)"))
             conn.execute(text("ALTER TABLE algo_stocks ADD COLUMN IF NOT EXISTS live_exit_price NUMERIC(10,2)"))
+            conn.execute(text("ALTER TABLE algo_strategies ADD COLUMN IF NOT EXISTS risk_multiplier NUMERIC(5,2) DEFAULT 1.0"))
     except Exception as e:
         print(f"[db] migration warning: {e}")
     print("[db] All tables created/verified")
