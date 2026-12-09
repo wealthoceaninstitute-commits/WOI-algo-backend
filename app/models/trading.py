@@ -190,6 +190,8 @@ class AlgoStrategy(Base):
     live_scan_seconds = Column(Integer, default=60)
 
     risk_per_trade    = Column(Numeric(10, 2), default=400.0)
+    # Per-client size: effective risk = master risk_per_trade × risk_multiplier (e.g. 0.5, 1.5, 2)
+    risk_multiplier   = Column(Numeric(5, 2), default=1.0)
 
     entry_buffer_pct  = Column(Numeric(6, 4), default=0.004)
     sl_pct            = Column(Numeric(6, 4), default=0.004)
