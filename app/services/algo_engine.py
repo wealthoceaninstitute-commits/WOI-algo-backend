@@ -153,14 +153,28 @@ def _subscribed_clients(db: Session) -> list[tuple[ClientProfile, AlgoStrategy]]
     return result
 
 
-# Settings that stay per client even though the master config form has them
-CLIENT_OWN_FIELDS = {"risk_per_trade"}
+# Settings that stay per client even though the master config form has them.
+# Risk per trade now follows the master; each client is sized by its own risk_multiplier
+# (not a master field, so the sync never touches it).
+CLIENT_OWN_FIELDS: set = set()
+
+
+def effective_risk(strategy) -> float:
+    """Client's risk per trade = master risk_per_trade × client's risk_multiplier."""
+    base = float(strategy.risk_per_trade or 0)
+    try:
+        mult = float(getattr(strategy, "risk_multiplier", None) or 1.0)
+    except (TypeError, ValueError):
+        mult = 1.0
+    if mult <= 0:
+        mult = 1.0
+    return round(base * mult, 2)
 
 
 def _sync_master_config(db: Session, clients) -> dict:
     """8:45 — copy every master-config setting into every subscribed client's strategy, so all
     accounts (paper and live) select and trade the same stocks. A client row that drifted (old
-    defaults, own form save) is corrected here. Risk per trade stays per client.
+    defaults, own form save) is corrected here. Risk is sized per client by risk_multiplier.
     Returns {profile_id: ["min_price 50→0", ...]} for the rows that changed."""
     from app.models.trading import MasterAlgoConfig
     from app.routers.algo import MASTER_FIELDS
@@ -570,7 +584,7 @@ def _entry_levels(candle: dict, strategy, security_id: str) -> dict:
     """Trigger levels + quantity for ONE client's strategy from the shared first candle."""
     buf  = float(strategy.entry_buffer_pct)
     sl   = float(strategy.sl_pct)
-    risk = float(strategy.risk_per_trade)
+    risk = effective_risk(strategy)
 
     base_buy  = candle["close"] if strategy.entry_reference == "close" else candle["high"]
     base_sell = candle["close"] if strategy.entry_reference == "close" else candle["low"]
@@ -2378,7 +2392,8 @@ async def run_daily_algo():
                 _log(run, "Master config applied — corrected: " + ", ".join(synced[profile.id]), db)
             _log(run,
                 f"Strategy: {strategy.name} | Gap: {strategy.gap_min}–{strategy.gap_max}% | "
-                f"Risk: ₹{strategy.risk_per_trade} | Target: 1:{strategy.target_r}R | "
+                f"Risk: ₹{effective_risk(strategy):.0f} (₹{float(strategy.risk_per_trade or 0):.0f} × "
+                f"{float(strategy.risk_multiplier or 1):g}) | Target: 1:{strategy.target_r}R | "
                 f"Max stocks: {strategy.max_stocks_per_day}", db)
 
         # Load universes
