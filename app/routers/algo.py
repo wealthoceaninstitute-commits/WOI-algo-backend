@@ -81,7 +81,7 @@ def _sync_from_master_if_newly_subscribed(s: AlgoStrategy, was_active: bool, db:
         _copy_master_fields(s, db)
 
 
-def _apply_strategy(s: AlgoStrategy, payload: AlgoStrategyRequest) -> AlgoStrategy:
+def _apply_strategy(s: AlgoStrategy, payload: AlgoStrategyRequest, allow_multiplier: bool = False) -> AlgoStrategy:
     """
     Apply ONLY the fields present in the request body. A subscribe / unsubscribe toggle that sends
     just {"is_active": true} therefore changes nothing else (mode, universe, filters stay as stored);
@@ -100,6 +100,9 @@ def _apply_strategy(s: AlgoStrategy, payload: AlgoStrategyRequest) -> AlgoStrate
             setattr(s, f, getattr(payload, f))
     if "trail_sl_steps" in sent:
         s.trail_sl_steps = json.dumps([[t.r_trigger, t.lock_r] for t in payload.trail_sl_steps])
+    # Risk multiplier is set by the master only (a client's own save never changes it)
+    if allow_multiplier and "risk_multiplier" in sent:
+        s.risk_multiplier = round(float(payload.risk_multiplier), 2)
     return s
 
 
@@ -551,7 +554,7 @@ def update_client_strategy(
         raise HTTPException(status_code=404, detail="Client not found")
     s = _get_or_create_strategy(client_profile_id, db)
     was_active = bool(s.is_active)
-    s = _apply_strategy(s, payload)
+    s = _apply_strategy(s, payload, allow_multiplier=True)
     _sync_from_master_if_newly_subscribed(s, was_active, db)
     profile.paper_trading = s.paper_trading      # keep the profile flag in step (engine uses the algo flag)
     db.commit()
