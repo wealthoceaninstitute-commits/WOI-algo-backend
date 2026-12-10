@@ -77,3 +77,10 @@ async def wait_pending(timeout: float = 45.0):
 def live_in_flight() -> int:
     from app.services.execution import live
     return live.in_flight()
+
+
+async def sweep_orders(final: bool = False):
+    """Cancel every pending algo order at Dhan whose trade is finished (final=True: before the
+    algo stops for the day — also squares off any intraday position the algo no longer tracks)."""
+    from app.services.execution import live
+    await live.sweep_orders(final)
