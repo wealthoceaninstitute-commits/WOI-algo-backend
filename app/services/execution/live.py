@@ -27,7 +27,7 @@ exchange fills it the instant price reaches the level, so no entry is lost or ch
 """
 
 import asyncio, time, traceback
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Optional
 from sqlalchemy import update, func, case
 
@@ -66,6 +66,11 @@ ARM_ORDER_TYPE       = "STOP_LOSS"          # stop order type at Dhan: SL-Limit 
 STOP_LIMIT_TICKS     = 1                    # SL-Limit price = trigger ± 1 tick (NSE price-band tick)
 ARMED_FILL_WAIT      = 12                   # polls (~0.5 s each) for a triggered resting order to show TRADED
 ORDER_SPACING        = 0.12                 # seconds between order calls per client (Dhan: 10/s)
+
+OCO_CANCEL_RETRIES   = 3                    # extra cancel attempts for the opposite entry leg (one-cancels-other)
+SWEEP_CANCEL_ROUNDS  = 3                    # order sweep: re-read the order book + cancel up to N times
+SWEEP_SETTLE_SECS    = 30                   # mid-day sweep: leave a stock alone this long after it closed
+SWEEP_SQUARE_OFF     = True                 # final sweep: square off an intraday position the algo no longer tracks
 
 OCO_POLL_SECS        = 1.5                  # how often the OCO watcher reads the order book per open position
 TARGET_FILL_WAIT     = 6                    # polls (~0.5 s) for the resting target to show TRADED on a TARGET exit
@@ -593,6 +598,18 @@ async def _execute_live_order(it: OrderIntent):
             done = await _take_resting_fill(it, token, proxy, mine)
         if other_task is not None:
             o = await other_task
+            # The cancel can fail to land (Dhan busy / rate-limited at 9:16). Retry — once the protective
+            # stop is placed it reuses this column and the opposite entry order id would be forgotten.
+            for _ in range(OCO_CANCEL_RETRIES):
+                if o.get("status") in ("CANCELLED", "EXECUTED", "REJECTED") or o.get("filled"):
+                    break
+                await asyncio.sleep(0.6)
+                o = await _cancel_resting(it.profile_id, token, proxy, other)
+            if o.get("status") not in ("CANCELLED", "EXECUTED", "REJECTED") and not o.get("filled"):
+                await asyncio.to_thread(
+                    _note_and_print, it,
+                    f"⚠ LIVE {it.symbol}: opposite entry order {other} NOT confirmed cancelled "
+                    f"(state {o.get('status')}) — the order sweep will retry")
             if o.get("status") == "CANCELLED" and not o.get("filled"):
                 await asyncio.to_thread(_set_order_col, it.stock_id, "SELL" if it.side == "BUY" else "BUY", None)
             if o.get("filled"):
@@ -1156,3 +1173,204 @@ async def _run_live_intent(it: OrderIntent, prior: Optional[asyncio.Task]):
             await asyncio.to_thread(_live_record_failure, it, f"internal error {type(e).__name__}: {e}")
         except Exception:
             pass
+
+
+# ── Order sweep: no algo order may stay pending once its trade is finished ────
+#
+# A resting order that outlives its trade (e.g. the opposite entry leg whose OCO cancel never
+# landed) can trigger later and open a position nobody is watching. The sweep reads each live
+# client's Dhan order book and cancels every PENDING order the algo placed (matched by order id or
+# by the correlationId prefix of the stock) whose stock is finished.
+#   • mid-day (final=False): every ~30 s while monitoring, for stocks closed ≥30 s ago — cancel only
+#   • final  (final=True) : before the algo stops for the day — cancel, verify the book is clean,
+#     then square off any leftover intraday position on an algo stock
+
+_sweep_running = False
+
+
+def _sweep_targets_sync(final: bool) -> dict:
+    """profile_id → {stocks: [...], active_sids: {...}} for today's live-routed stocks."""
+    db = SessionLocal()
+    try:
+        rows = (db.query(AlgoStock).join(AlgoRun, AlgoRun.id == AlgoStock.run_id)
+                .filter(AlgoRun.run_date == date.today()).all())
+        now = datetime.now(timezone.utc)
+        out: dict = {}
+        for s in rows:
+            if not (s.live_status or s.buy_order_id or s.sell_order_id):
+                continue                                    # paper / never touched the broker
+            p = out.setdefault(s.client_profile_id, {"stocks": [], "active_sids": set()})
+            sid = str(s.security_id)
+            busy = s.status in ("watching", "entered")
+            if not final and s.live_status in ("ENTRY_PENDING", "ENTRY_OK"):
+                busy = True                                 # exit still being worked at the broker
+            if not final and not busy:
+                when = s.exit_time or s.updated_at
+                if when is not None:
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    busy = (now - when).total_seconds() < SWEEP_SETTLE_SECS
+            if not final and _stock_lock(s.id).locked():
+                busy = True
+            if busy:
+                p["active_sids"].add(sid)
+            p["stocks"].append({"id": s.id, "run_id": s.run_id, "symbol": s.symbol, "sid": sid,
+                                "oids": {str(x) for x in (s.buy_order_id, s.sell_order_id) if x}})
+        return {k: v for k, v in out.items() if v["stocks"]}
+    finally:
+        db.close()
+
+
+async def _sweep_square_off(pid: str, ctx: dict, token: str, st: dict, side: str, qty: int, why: str) -> str:
+    it = OrderIntent(mode="live", kind="EXIT", stock_id=st["id"], run_id=st["run_id"], profile_id=pid,
+                     symbol=st["symbol"], security_id=st["sid"], side=side, qty=qty, reason=why)
+    corr = st["id"].replace("-", "")[:21] + "S" + f"{int(time.time()) % 100:02d}"
+    r = await _place_with_recovery(it, ctx, token, qty, corr=corr)
+    return (f"✓ squared off {side} x{qty} at market (order {r.get('order_id')})" if r.get("success")
+            else f"⚠ SQUARE-OFF FAILED: {r.get('message')} — CLOSE IT IN THE DHAN APP")
+
+
+async def _sweep_profile(pid: str, info: dict, final: bool):
+    stocks   = info["stocks"]
+    active   = info["active_sids"]
+    run_ids  = sorted({s["run_id"] for s in stocks})
+    by_oid   = {oid: s for s in stocks for oid in s["oids"]}
+    by_pref  = {s["id"].replace("-", "")[:22]: s for s in stocks}
+    by_sid   = {s["sid"]: s for s in stocks}
+
+    def log(msg: str):
+        print(f"[live] sweep {pid[:8]}: {msg}")
+        engine._log_runs_sync(run_ids, msg)
+
+    ctx = await asyncio.to_thread(_load_live_ctx, pid, stocks[0]["id"])
+    if ctx.get("error"):
+        if final:
+            await asyncio.to_thread(log, f"⚠ ORDER SWEEP skipped: {ctx['error']} — CHECK PENDING ORDERS IN THE DHAN APP")
+        return
+    token = ctx.get("token")
+    if not ctx.get("token_ok"):
+        token = await _refresh_live_token(pid, token)
+    if not token:
+        if final:
+            await asyncio.to_thread(log, "⚠ ORDER SWEEP skipped: no valid Dhan token — CHECK PENDING ORDERS IN THE DHAN APP")
+        return
+    proxy = ctx.get("proxy") or {}
+
+    def match(o: dict) -> Optional[dict]:
+        st = by_oid.get(str(o.get("orderId")))
+        corr = str(o.get("correlationId") or "")
+        if not st and len(corr) >= 22:
+            st = by_pref.get(corr[:22])
+        return st
+
+    cancelled = 0
+    leftover: list = []
+    foreign:  list = []
+    book_ok = False
+    for rnd in range(SWEEP_CANCEL_ROUNDS if final else 1):
+        try:
+            res = await asyncio.wait_for(get_order_book(token, **proxy), 8)
+        except Exception as e:
+            res = {"success": False, "message": f"{type(e).__name__}: {e}"}
+        orders = res.get("data") if res.get("success") else None
+        if not isinstance(orders, list):
+            if final and rnd == SWEEP_CANCEL_ROUNDS - 1:
+                await asyncio.to_thread(log, f"⚠ ORDER SWEEP: could not read the Dhan order book "
+                                             f"({res.get('message')}) — CHECK PENDING ORDERS IN THE DHAN APP")
+            await asyncio.sleep(1.0)
+            continue
+        book_ok = True
+        leftover, foreign = [], []
+        for o in orders:
+            if _map_status(o.get("orderStatus", "")) != "PENDING":
+                continue
+            st = match(o)
+            if st and st["sid"] not in active:
+                leftover.append((o, st))
+            elif not st and str(o.get("securityId")) in by_sid and str(o.get("securityId")) not in active:
+                foreign.append(o)
+        if not leftover:
+            break
+        for o, st in leftover:
+            oid  = str(o.get("orderId"))
+            desc = (f"{o.get('transactionType', '')} x{o.get('quantity', '')} "
+                    f"{o.get('orderType', '')} trig ₹{float(o.get('triggerPrice') or 0):.2f} "
+                    f"px ₹{float(o.get('price') or 0):.2f}")
+            c = await _cancel_resting(pid, token, proxy, oid)
+            if c["filled"]:
+                back = "SELL" if str(o.get("transactionType", "")).upper() == "BUY" else "BUY"
+                msg = await _sweep_square_off(pid, ctx, token, st, back, c["filled"], "SWEEP_FILL")
+                await asyncio.to_thread(log, f"⚠ SWEEP {st['symbol']}: leftover order {oid} ({desc}) filled "
+                                             f"x{c['filled']} @ ₹{c['avg']:.2f} while being cancelled — {msg}")
+            elif c["status"] == "CANCELLED":
+                cancelled += 1
+                await asyncio.to_thread(log, f"SWEEP {st['symbol']}: leftover pending order {oid} ({desc}) cancelled")
+        await asyncio.sleep(0.5)
+    else:
+        if final and book_ok and leftover:
+            names = ", ".join(f"{st['symbol']} {o.get('orderId')}" for o, st in leftover)
+            await asyncio.to_thread(log, f"⚠ ORDER SWEEP: could NOT cancel {names} — CANCEL IN THE DHAN APP NOW")
+
+    if foreign and final:
+        names = ", ".join(f"{by_sid[str(o.get('securityId'))]['symbol']} {o.get('transactionType')} "
+                          f"{o.get('orderId')}" for o in foreign)
+        await asyncio.to_thread(log, f"⚠ ORDER SWEEP: pending order(s) not placed by the algo on algo stocks: "
+                                     f"{names} — left untouched, check them in the Dhan app")
+
+    if not final:
+        return
+
+    # positions: nothing intraday may remain open on an algo stock the engine no longer tracks
+    net_left = []
+    if SWEEP_SQUARE_OFF:
+        await asyncio.sleep(1.0)                     # Dhan positions lag fills slightly
+        try:
+            pres = await asyncio.wait_for(get_positions(token, **proxy), 8)
+        except Exception:
+            pres = {}
+        data = pres.get("data") if pres.get("success") else None
+        for p in (data if isinstance(data, list) else []):
+            sid = str(p.get("securityId"))
+            if sid not in by_sid or sid in active:
+                continue
+            if str(p.get("productType", "INTRADAY")) not in ("INTRADAY", "MIS"):
+                continue
+            try:
+                net = int(p.get("netQty") or 0)
+            except Exception:
+                continue
+            if net == 0:
+                continue
+            st  = by_sid[sid]
+            msg = await _sweep_square_off(pid, ctx, token, st, "SELL" if net > 0 else "BUY", abs(net), "SWEEP_POSITION")
+            net_left.append(st["symbol"])
+            await asyncio.to_thread(log, f"⚠ SWEEP {st['symbol']}: open intraday position net {net:+d} at Dhan "
+                                         f"with no algo trade on it — {msg}")
+
+    if book_ok and not leftover and not net_left:
+        await asyncio.to_thread(
+            log, f"Order sweep: Dhan clean — {cancelled} leftover order(s) cancelled, no pending algo orders, no open positions")
+
+
+async def sweep_orders(final: bool = False):
+    """Cancel pending algo orders of finished stocks for every live client (see above)."""
+    global _sweep_running
+    if _sweep_running and final:
+        for _ in range(60):                      # let a mid-day sweep finish, then run the final one
+            await asyncio.sleep(0.5)
+            if not _sweep_running:
+                break
+    if _sweep_running:
+        return
+    _sweep_running = True
+    try:
+        targets = await asyncio.to_thread(_sweep_targets_sync, final)
+        if not targets:
+            return
+        results = await asyncio.gather(*(_sweep_profile(pid, info, final) for pid, info in targets.items()),
+                                       return_exceptions=True)
+        for r in results:
+            if isinstance(r, Exception):
+                print(f"[live] order sweep error: {type(r).__name__}: {r}")
+    finally:
+        _sweep_running = False
