@@ -27,6 +27,7 @@ exchange fills it the instant price reaches the level, so no entry is lost or ch
 """
 
 import asyncio, time, traceback
+from types import SimpleNamespace
 from datetime import date, datetime, timezone
 from typing import Optional
 from sqlalchemy import update, func, case
@@ -67,6 +68,7 @@ STOP_LIMIT_TICKS     = 1                    # SL-Limit price = trigger ± 1 tick
 ARMED_FILL_WAIT      = 12                   # polls (~0.5 s each) for a triggered resting order to show TRADED
 ORDER_SPACING        = 0.12                 # seconds between order calls per client (Dhan: 10/s)
 
+ENTRY_CONFIRM_POLLS  = 16                   # extra polls (~0.5 s) for a MARKET entry Dhan has not reported TRADED
 OCO_CANCEL_RETRIES   = 3                    # extra cancel attempts for the opposite entry leg (one-cancels-other)
 SWEEP_CANCEL_ROUNDS  = 3                    # order sweep: re-read the order book + cancel up to N times
 SWEEP_SETTLE_SECS    = 30                   # mid-day sweep: leave a stock alone this long after it closed
@@ -389,13 +391,87 @@ def _entry_fill_known_sync(stock_id: str) -> bool:
         db.close()
 
 
-async def _ensure_entry_fill(it: OrderIntent, token: str, proxy: dict, entry_oid: str):
-    """The entry poll can end while Dhan still says PENDING (no avg price) — fetch the fill now."""
+def _entry_fill_sync(stock_id: str) -> float:
+    db = SessionLocal()
+    try:
+        s = db.query(AlgoStock.live_entry_price).filter(AlgoStock.id == stock_id).first()
+        return float(s[0]) if s and s[0] else 0.0
+    finally:
+        db.close()
+
+
+def _rebase_entry_sync(stock_id: str, fill: float) -> Optional[tuple]:
+    """The live entry filled at `fill` (may differ from the signal price by slippage). Make the fill the
+    trade's entry, so SL / target / trailing / P&L are all measured from it and the planned R:R holds
+    exactly. Returns (sl_price, target_price) from the fill, or None if the trade is no longer open."""
+    db = SessionLocal()
+    try:
+        s = db.query(AlgoStock).filter(AlgoStock.id == stock_id).first()
+        if not s or not s.entry_direction or fill <= 0:
+            return None
+        if not s.live_entry_price:
+            s.live_entry_price = fill
+        if s.status != "entered":
+            db.commit()
+            return None
+        strat = db.query(AlgoStrategy).filter(AlgoStrategy.client_profile_id == s.client_profile_id).first()
+        if not strat:
+            db.commit()
+            return None
+        ns    = SimpleNamespace(sl_pct=strat.sl_pct, target_r=strat.target_r)
+        trail = engine.parse_trail_steps(strat.trail_sl_steps)
+        old   = float(s.entry_price or 0)
+        s.entry_price = fill
+        s.peak_price  = fill
+        sl  = float(engine._trail_levels(s, fill, ns, trail)["sl_price"])
+        tgt = float(engine._target_price(s, ns))
+        slip = (fill - old) if s.entry_direction == "BUY" else (old - fill)   # + = worse than signal
+        engine._append_run_log(db, s.run_id, [
+            f"[{engine._stamp()}] LIVE {s.symbol}: entry set to Dhan fill ₹{fill:.2f} "
+            f"(signal ₹{old:.2f}, slippage {slip:+.2f}) → SL ₹{sl:.2f} | target ₹{tgt:.2f} — R:R kept"])
+        db.commit()
+        return sl, tgt
+    except Exception as e:
+        print(f"[live] rebase entry failed: {type(e).__name__}: {e}")
+        db.rollback()
+        return None
+    finally:
+        db.close()
+
+
+async def _move_target(it: OrderIntent, ctx: dict, token: str, proxy: dict, tgt: float):
+    """Fill arrived after the exit legs were placed → move the resting target LIMIT to the fill-based level.
+    (The protective stop follows by itself: the engine's SL_UPDATE now comes from the new entry.)"""
+    oid = _tgt_oid.get(it.stock_id)
+    if not oid:
+        return
+    st = await _order_state(token, proxy, oid)
+    if st.get("status") != "PENDING" or abs(float(st.get("price") or 0) - tgt) < 0.005:
+        return
+    qty = int(st.get("remaining_qty") or st.get("quantity") or it.qty)
+    await _throttle(it.profile_id)
+    try:
+        res = await asyncio.wait_for(modify_order(token, ctx["client_id"], oid, "LIMIT", qty, tgt, **proxy), 8)
+    except Exception as e:
+        res = {"success": False, "message": f"{type(e).__name__}: {e}"}
+    await asyncio.to_thread(
+        _live_note, it,
+        f"LIVE {it.symbol}: target at Dhan moved to ₹{tgt:.2f} (from fill)" if res.get("success")
+        else f"⚠ LIVE {it.symbol}: could not move target to ₹{tgt:.2f} ({res.get('message')}) — "
+             f"the engine still exits at the fill-based target")
+
+
+async def _ensure_entry_fill(it: OrderIntent, token: str, proxy: dict, entry_oid: str, ctx: Optional[dict] = None):
+    """The entry poll can end while Dhan still says PENDING (no avg price) — fetch the fill now,
+    then re-base SL / target on it."""
     if not entry_oid or await asyncio.to_thread(_entry_fill_known_sync, it.stock_id):
         return
     f = await _poll_fill(token, proxy, entry_oid, rounds=6)
     if f.get("avg"):
         await asyncio.to_thread(_store_entry_fill_sync, it.stock_id, float(f["avg"]))
+        lv = await asyncio.to_thread(_rebase_entry_sync, it.stock_id, float(f["avg"]))
+        if lv and ctx:
+            await _move_target(it, ctx, token, proxy, lv[1])
 
 
 def _live_record_success(it: OrderIntent, order_id: str, fill: dict, qty: int, how: str = "MKT"):
@@ -654,6 +730,13 @@ async def _execute_live_order(it: OrderIntent):
     order_id = res.get("order_id")
     fill = await _poll_fill(token, ctx.get("proxy") or {}, order_id) if order_id else {"status": "UNKNOWN", "avg": 0.0}
 
+    if it.kind == "ENTRY" and order_id and fill.get("status") not in ("EXECUTED", "REJECTED", "CANCELLED"):
+        # Not filled yet (TRANSIT / PENDING / no answer). Booking it now would place exit legs for a
+        # position that may never exist — and a filled target / SL leg then OPENS a fresh position.
+        fill = await _confirm_entry_fill(it, token, ctx.get("proxy") or {}, order_id)
+        if fill is None:
+            return                                            # unresolved — flagged loudly, nothing booked
+
     if fill.get("status") in ("REJECTED", "CANCELLED"):        # accepted by Dhan, refused by the exchange / RMS
         await asyncio.to_thread(
             _live_record_failure, it,
@@ -664,6 +747,46 @@ async def _execute_live_order(it: OrderIntent):
 
 
 # ── Stop orders at Dhan ───────────────────────────────────────────────────────
+
+async def _confirm_entry_fill(it: OrderIntent, token: str, proxy: dict, order_id: str) -> Optional[dict]:
+    """A MARKET entry that Dhan has not reported as TRADED yet: poll a while longer; still nothing →
+    cancel it. Returns a fill dict (EXECUTED, or CANCELLED / REJECTED with nothing filled), or None
+    when the state cannot be determined (then nothing is booked and the trade stays ENTRY_PENDING)."""
+    f = await _poll_fill(token, proxy, order_id, rounds=ENTRY_CONFIRM_POLLS)
+    if f["status"] in ("EXECUTED", "REJECTED", "CANCELLED") and not (f["status"] != "EXECUTED" and f.get("filled")):
+        return f
+    c = await _cancel_resting(it.profile_id, token, proxy, order_id)
+    if c["filled"]:
+        return {"status": "EXECUTED", "avg": c["avg"], "filled": c["filled"]}
+    if c["status"] in ("CANCELLED", "REJECTED"):
+        return {"status": c["status"], "avg": 0.0, "filled": 0,
+                "reason": "no fill at Dhan within the confirm window — cancelled"}
+    await asyncio.to_thread(
+        _note_and_print, it,
+        f"⚠ LIVE ENTRY {it.side} {it.symbol}: order {order_id} state {c['status']} — fill NOT confirmed, "
+        f"no exit orders placed; CHECK THE DHAN APP")
+    return None
+
+
+async def _broker_net_confirmed(it: OrderIntent, token: str, proxy: dict, entry_oid: str) -> Optional[int]:
+    """Signed broker net qty for this entry (positions can lag a fill by a moment — re-check).
+    Returns >0 / <0 only when it is on the entry's side; 0 = nothing there; None = could not tell."""
+    want = 1 if it.side == "BUY" else -1
+    net = None
+    for i in range(4):
+        net = await _broker_position_qty(token, proxy, it.security_id, timeout=4.0)
+        if net and net * want > 0:
+            return net
+        await asyncio.sleep(0.6)
+    if entry_oid:                                   # positions lagging? ask the order itself
+        st = await _order_state(token, proxy, entry_oid)
+        filled = int(st.get("filled_qty") or 0)
+        if filled > 0:
+            return want * filled
+        if st.get("status") in ("CANCELLED", "REJECTED", "PENDING"):
+            return 0
+    return None if net is None else (0 if not net or net * want < 0 else net)
+
 
 def _stop_limit(security_id: str, side: str, trigger: float) -> float:
     """Limit price for an SL-Limit order: 1 tick beyond the trigger (BUY above, SELL below)."""
@@ -726,47 +849,75 @@ async def _place_protective(it: OrderIntent):
         return
     proxy = ctx.get("proxy") or {}
     entry_oid = ctx.get("buy_oid") if it.side == "BUY" else ctx.get("sell_oid")
-    # The entry fill is already confirmed. Dhan's positions can lag the fill by a moment, so a
-    # 0 right after the fill is not "flat" — re-check a few times, then protect the entry qty.
-    net = None
-    for i in range(3):
-        net = await _broker_position_qty(token, proxy, it.security_id, timeout=4.0)
-        if net:
-            break
-        await asyncio.sleep(0.5)
-    qty  = abs(net) if net else it.qty
+    # Exit legs sit on the OPPOSITE side. With no position behind them, a filled target / SL leg
+    # opens a brand-new position (WELSPUNLIV 15-Dec: BUY target filled, no SELL entry → +668 long).
+    # So: size them from the real broker position, and place nothing if there is none.
+    net = await _broker_net_confirmed(it, token, proxy, entry_oid)
+    if net == 0:
+        await asyncio.to_thread(
+            _live_record_failure, it,
+            f"Dhan shows NO {it.side} position for this entry (order {entry_oid or '—'} not filled) — "
+            f"target / SL orders NOT placed")
+        return
+    if net is None:
+        await asyncio.to_thread(
+            _note_and_print, it,
+            f"⚠ LIVE {it.symbol}: could not confirm the {it.side} position at Dhan — target / SL orders NOT "
+            f"placed (they could open a fresh position); the engine exits at market. CHECK THE DHAN APP")
+        return
+    qty  = min(abs(net), it.qty) if it.qty else abs(net)
     side = "SELL" if it.side == "BUY" else "BUY"
+
+    # SL and target are measured from the REAL Dhan fill, not the signal price: any entry slippage
+    # shifts both by the same amount, so the trade keeps exactly 1R risk and target_r reward.
+    stop_px, tgt_px = it.stop_price, it.target_price
+    fill = await asyncio.to_thread(_entry_fill_sync, it.stock_id)
+    if not fill and entry_oid:
+        f = await _poll_fill(token, proxy, entry_oid, rounds=4)
+        fill = float(f.get("avg") or 0)
+        if fill:
+            await asyncio.to_thread(_store_entry_fill_sync, it.stock_id, fill)
+    if fill:
+        lv = await asyncio.to_thread(_rebase_entry_sync, it.stock_id, fill)
+        if lv:
+            stop_px = lv[0]
+            if tgt_px > 0:
+                tgt_px = lv[1]
+    else:
+        await asyncio.to_thread(_note_and_print, it,
+                                f"LIVE {it.symbol}: Dhan fill price not known yet — exit legs from the signal price, "
+                                f"moved to the fill as soon as it arrives")
 
     # 1) protective stop
     sit  = OrderIntent(**{**it.__dict__, "kind": "STOP", "side": side, "qty": qty})
-    res  = await _place_stop(sit, ctx, token, qty, it.stop_price, _corr_id(it.stock_id, "STOP"))
+    res  = await _place_stop(sit, ctx, token, qty, stop_px, _corr_id(it.stock_id, "STOP"))
     if res.get("success"):
         await asyncio.to_thread(_set_order_col, it.stock_id, side, str(res["order_id"]))
-        _sl_sent[it.stock_id] = it.stop_price
+        _sl_sent[it.stock_id] = stop_px
         await asyncio.to_thread(_note_and_print, it,
-                                f"LIVE {it.symbol}: protective {side} x{qty} stop at Dhan, trigger ₹{it.stop_price:.2f} "
+                                f"LIVE {it.symbol}: protective {side} x{qty} stop at Dhan, trigger ₹{stop_px:.2f} "
                                 f"[{res['how']}] ✓ order_id={res['order_id']}")
     else:
         await asyncio.to_thread(_note_and_print, it,
                                 f"⚠ LIVE {it.symbol}: protective stop NOT placed ({res.get('message')}) — "
-                                f"the engine will still exit at market when SL ₹{it.stop_price:.2f} is hit")
+                                f"the engine will still exit at market when SL ₹{stop_px:.2f} is hit")
 
     # 2) target
     placed_tgt = False
-    if it.target_price > 0:
+    if tgt_px > 0:
         tit = OrderIntent(**{**it.__dict__, "kind": "TGT", "side": side, "qty": qty})
         tr  = await _place_with_recovery(tit, ctx, token, qty, order_type="LIMIT",
-                                         price=float(it.target_price), corr=_corr_id(it.stock_id, "TGT"))
+                                         price=float(tgt_px), corr=_corr_id(it.stock_id, "TGT"))
         if tr.get("success") and tr.get("order_id"):
             placed_tgt = True
             _tgt_oid[it.stock_id] = str(tr["order_id"])
             await asyncio.to_thread(_note_and_print, it,
-                                    f"LIVE {it.symbol}: target {side} x{qty} LIMIT at Dhan ₹{it.target_price:.2f} "
+                                    f"LIVE {it.symbol}: target {side} x{qty} LIMIT at Dhan ₹{tgt_px:.2f} "
                                     f"✓ order_id={tr['order_id']}")
         else:
             await asyncio.to_thread(_note_and_print, it,
                                     f"⚠ LIVE {it.symbol}: target order NOT placed ({tr.get('message')}) — "
-                                    f"the engine will exit at market when target ₹{it.target_price:.2f} is hit")
+                                    f"the engine will exit at market when target ₹{tgt_px:.2f} is hit")
     if not placed_tgt:
         _tgt_none.add(it.stock_id)
 
@@ -774,7 +925,7 @@ async def _place_protective(it: OrderIntent):
         _start_oco(it.stock_id, it.run_id, it.profile_id, it.symbol, it.security_id, side, qty)
 
     # exit legs are safe at Dhan — now make sure the real entry fill price is on record
-    await _ensure_entry_fill(it, token, proxy, entry_oid)
+    await _ensure_entry_fill(it, token, proxy, entry_oid, ctx)
 
 
 async def _target_order(it: OrderIntent, token: str, proxy: dict) -> Optional[str]:
@@ -884,11 +1035,32 @@ async def _oco_watch(base: OrderIntent):
                 await asyncio.to_thread(_live_record_success, xit, oid,
                                         {"status": "EXECUTED", "avg": avg, "filled": qty}, qty,
                                         f"{name} (resting at Dhan)")
+                await _guard_flip(xit, ctx2, token, proxy)
             return
     except asyncio.CancelledError:
         raise
     except Exception as e:
         print(f"[live] OCO watcher {base.symbol} error: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+
+
+async def _guard_flip(xit: OrderIntent, ctx: dict, token: str, proxy: dict):
+    """An exit leg (side = xit.side) just filled. The broker position must now be flat or still on the
+    trade's side — never on the exit's side. If it is, the leg opened a fresh position: close it now."""
+    await asyncio.sleep(1.0)                                   # positions lag fills a moment
+    net = await _broker_position_qty(token, proxy, xit.security_id, timeout=4.0)
+    if not net:
+        return
+    flipped = (net > 0 and xit.side == "BUY") or (net < 0 and xit.side == "SELL")
+    if not flipped:
+        return
+    back = "SELL" if net > 0 else "BUY"
+    flat = OrderIntent(**{**xit.__dict__, "side": back, "qty": abs(net), "reason": "FLIP_GUARD"})
+    corr = xit.stock_id.replace("-", "")[:22] + "FG"
+    r = await _place_with_recovery(flat, ctx, token, abs(net), corr=corr)
+    msg = (f"✓ squared off {back} x{abs(net)} at market (order {r.get('order_id')})" if r.get("success")
+           else f"⚠ SQUARE-OFF FAILED: {r.get('message')} — CLOSE IT IN THE DHAN APP")
+    await asyncio.to_thread(_note_and_print, xit,
+                            f"⚠ LIVE {xit.symbol}: {xit.reason} leg left a NEW position at Dhan (net {net:+d}) — {msg}")
 
 
 async def _trail_protective(it: OrderIntent, ctx: dict, token: str, proxy: dict):
@@ -1317,13 +1489,11 @@ async def _sweep_profile(pid: str, info: dict, final: bool):
         await asyncio.to_thread(log, f"⚠ ORDER SWEEP: pending order(s) not placed by the algo on algo stocks: "
                                      f"{names} — left untouched, check them in the Dhan app")
 
-    if not final:
-        return
-
     # positions: nothing intraday may remain open on an algo stock the engine no longer tracks
+    # (mid-day too — a stray fill must not wait until the algo stops for the day)
     net_left = []
     if SWEEP_SQUARE_OFF:
-        await asyncio.sleep(1.0)                     # Dhan positions lag fills slightly
+        await asyncio.sleep(1.0 if final else 0)     # Dhan positions lag fills slightly
         try:
             pres = await asyncio.wait_for(get_positions(token, **proxy), 8)
         except Exception:
@@ -1347,7 +1517,7 @@ async def _sweep_profile(pid: str, info: dict, final: bool):
             await asyncio.to_thread(log, f"⚠ SWEEP {st['symbol']}: open intraday position net {net:+d} at Dhan "
                                          f"with no algo trade on it — {msg}")
 
-    if book_ok and not leftover and not net_left:
+    if final and book_ok and not leftover and not net_left:
         await asyncio.to_thread(
             log, f"Order sweep: Dhan clean — {cancelled} leftover order(s) cancelled, no pending algo orders, no open positions")
 
