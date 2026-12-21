@@ -58,7 +58,7 @@ from app.services.angel_ws import (
 from app.services.master_token import get_master_token, clear_master_token_cache
 from app.services.execution import (OrderIntent, PAPER, LIVE, dispatch, wait_pending, live_in_flight, arm_entries,
                                     sweep_orders,
-                                    BROKER_EXITS)
+                                    BROKER_EXITS, BROKER_ENTRIES)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -1478,6 +1478,16 @@ def _process_tick(ltp_map: dict) -> TickResult:
                     elif stock.direction == "DOWN" and sell_t and ltp <= sell_t:
                         direction = "SELL"
 
+                # A resting entry order already FILLED at Dhan (a spike between our LTP samples):
+                # the exchange fill is the truth — enter on that side, at that fill.
+                broker_fill = BROKER_ENTRIES.pop(stock.id, None) if stock.live_status == "ARMED" else None
+                if broker_fill:
+                    direction = broker_fill[0]
+                    if broker_fill[1]:
+                        ltp = float(broker_fill[1])
+                    book.log(stock.run_id, f"{stock.symbol}: {direction} entry order filled at Dhan before LTP "
+                                           f"showed the trigger — entering {direction}")
+
                 if not direction:
                     res.open_count += 1
                     if _live_log_due(f"w-{stock.id}-{stock.run_id}", LIVE_LOG_WATCHING_SECS):
@@ -1563,6 +1573,7 @@ def _process_tick(ltp_map: dict) -> TickResult:
                             profile_id=stock.client_profile_id, symbol=stock.symbol, security_id=sid,
                             side="SELL" if stock.entry_direction == "BUY" else "BUY",
                             qty=int(stock.quantity or 1),
+                            signal_price=float(stock.entry_price),   # entry this SL was computed from (stale-tick check)
                             stop_price=_trail_levels(stock, ltp, strat, trail_steps)["sl_price"]))
                     if _live_log_due(f"e-{stock.id}-{stock.run_id}", LIVE_LOG_ENTERED_SECS):
                         st = position_state(stock, ltp, strat, trail_steps)
