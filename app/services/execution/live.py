@@ -42,7 +42,7 @@ from app.services.dhan_trade import (
 from app.services.token_manager import (
     token_is_valid, get_stored_token, refresh_token, _get_proxy_kwargs,
 )
-from app.services.execution import OrderIntent, BROKER_EXITS
+from app.services.execution import OrderIntent, BROKER_EXITS, BROKER_ENTRIES
 from app.services import algo_engine as engine     # shared run-log helpers (resolved at call time)
 
 
@@ -65,6 +65,7 @@ LIVE_ORDER_TIMEOUT   = 12.0
 LIVE_ORDER_ATTEMPTS  = 3
 ARM_ORDER_TYPE       = "STOP_LOSS"          # stop order type at Dhan: SL-Limit (Dhan accepts it; SL-M is refused)
 STOP_LIMIT_TICKS     = 1                    # SL-Limit price = trigger ± 1 tick (NSE price-band tick)
+SL_EXIT_FILL_WAIT    = 3                    # polls (~1.25 s) for the protective stop before the market fallback
 ARMED_FILL_WAIT      = 12                   # polls (~0.5 s each) for a triggered resting order to show TRADED
 ORDER_SPACING        = 0.12                 # seconds between order calls per client (Dhan: 10/s)
 
@@ -155,6 +156,7 @@ def _load_live_ctx(profile_id: str, stock_id: str) -> dict:
         cred = profile.dhan_cred if profile else None
         stock = db.query(AlgoStock).filter(AlgoStock.id == stock_id).first()
         out = {"live_status": stock.live_status if stock else None,
+               "entry_price": float(stock.entry_price or 0) if stock else 0.0,
                "buy_oid":  (stock.buy_order_id  or "") if stock else "",
                "sell_oid": (stock.sell_order_id or "") if stock else ""}
         if not profile or not cred:
@@ -650,7 +652,9 @@ async def _execute_live_order(it: OrderIntent):
         # any other exit (target / EOD / recovery) → cancel it first, then close at market.
         if prot:
             if it.reason == "SL":
-                f = await _poll_fill(token, proxy, prot, rounds=ARMED_FILL_WAIT)
+                # Price is already beyond the SL. If the stop has not filled within ~1 s its limit was
+                # jumped — cancel and close at market now instead of waiting (MAHABANK 21-Dec: ~20 s).
+                f = await _poll_fill(token, proxy, prot, rounds=SL_EXIT_FILL_WAIT)
                 if f["status"] == "EXECUTED":
                     _sl_sent.pop(it.stock_id, None)
                     await asyncio.to_thread(_live_record_success, it, prot, f, f.get("filled") or it.qty, "SL (at Dhan)")
@@ -689,11 +693,14 @@ async def _execute_live_order(it: OrderIntent):
             if o.get("status") == "CANCELLED" and not o.get("filled"):
                 await asyncio.to_thread(_set_order_col, it.stock_id, "SELL" if it.side == "BUY" else "BUY", None)
             if o.get("filled"):
-                await asyncio.to_thread(
-                    _live_note, it,
-                    f"⚠ LIVE {it.symbol}: BOTH resting entry orders filled (price swung through both triggers) — "
-                    f"opposite {('SELL' if it.side == 'BUY' else 'BUY')} x{o['filled']} @ ₹{o['avg']:.2f}; "
-                    f"broker position is likely FLAT — check the Dhan app")
+                # BOTH entry legs filled (price swung through both triggers). The broker is (about)
+                # flat: there is no trade to protect. Never place exit legs on it — they would open a
+                # fresh position (PATANJALI 21-Dec). Book the trade closed at the opposite fill and
+                # square off whatever is left at Dhan.
+                opp = "SELL" if it.side == "BUY" else "BUY"
+                await _both_legs_filled(it, ctx, token, proxy, entered=done, opp_side=opp,
+                                        opp_qty=int(o["filled"]), opp_avg=float(o["avg"] or 0))
+                return
         if done:
             return
 
@@ -747,6 +754,121 @@ async def _execute_live_order(it: OrderIntent):
 
 
 # ── Stop orders at Dhan ───────────────────────────────────────────────────────
+
+def _mark_broker_closed_sync(stock_id: str, avg: float, note: str):
+    db = SessionLocal()
+    try:
+        st = db.query(AlgoStock).filter(AlgoStock.id == stock_id).first()
+        if st:
+            st.live_status = "EXIT_OK"
+            if avg > 0:
+                st.live_exit_price = avg
+            engine._append_run_log(db, st.run_id, [f"[{engine._stamp()}] {note}"])
+            db.commit()
+    except Exception as e:
+        print(f"[live] mark closed failed: {type(e).__name__}: {e}")
+        db.rollback()
+    finally:
+        db.close()
+
+
+async def _square_net(it: OrderIntent, ctx: dict, token: str, proxy: dict, why: str) -> str:
+    """Close whatever intraday position Dhan holds on this security, at market."""
+    await asyncio.sleep(1.0)                                    # positions lag fills a moment
+    net = await _broker_position_qty(token, proxy, it.security_id, timeout=5.0)
+    if net is None:
+        return "position could not be read — CHECK THE DHAN APP"
+    if net == 0:
+        return "Dhan position flat"
+    back = "SELL" if net > 0 else "BUY"
+    flat = OrderIntent(**{**it.__dict__, "kind": "EXIT", "side": back, "qty": abs(net), "reason": why})
+    corr = it.stock_id.replace("-", "")[:22] + "BF"
+    r = await _place_with_recovery(flat, ctx, token, abs(net), corr=corr)
+    return (f"leftover net {net:+d} squared off {back} at market (order {r.get('order_id')})" if r.get("success")
+            else f"⚠ SQUARE-OFF of net {net:+d} FAILED: {r.get('message')} — CLOSE IT IN THE DHAN APP")
+
+
+async def _both_legs_filled(it: OrderIntent, ctx: dict, token: str, proxy: dict, entered: bool,
+                            opp_side: str, opp_qty: int, opp_avg: float):
+    msg = await _square_net(it, ctx, token, proxy, "BOTH_FILLED")
+    head = (f"⚠ LIVE {it.symbol}: BOTH entry orders filled at Dhan (price swung through both triggers) — "
+            f"opposite {opp_side} x{opp_qty} @ ₹{opp_avg:.2f}; {msg}")
+    if entered:
+        # our side is booked as entered → close the trade at the opposite fill (that is what happened)
+        BROKER_EXITS[it.stock_id] = ("BOTH_FILLED", opp_avg)
+        await asyncio.to_thread(_mark_broker_closed_sync, it.stock_id, opp_avg,
+                                head + " — trade closed, no target / SL placed")
+    else:
+        await asyncio.to_thread(_live_record_failure, it, head + " — trade skipped")
+
+
+# ── Armed watcher: a resting entry can fill on a spike the engine's LTP never shows ──────────
+_armed_watchers: dict[str, asyncio.Task] = {}
+ARMED_POLL_SECS = 1.5
+
+
+def _armed_stocks_sync(profile_id: str) -> list:
+    db = SessionLocal()
+    try:
+        rows = (db.query(AlgoStock).join(AlgoRun, AlgoRun.id == AlgoStock.run_id)
+                .filter(AlgoRun.run_date == date.today(), AlgoStock.client_profile_id == profile_id,
+                        AlgoStock.status == "watching", AlgoStock.live_status == "ARMED").all())
+        return [{"id": r.id, "symbol": r.symbol, "run_id": r.run_id,
+                 "legs": [(side, str(oid)) for side, oid in (("BUY", r.buy_order_id), ("SELL", r.sell_order_id)) if oid]}
+                for r in rows]
+    finally:
+        db.close()
+
+
+def _ensure_armed_watch(profile_id: str, any_stock_id: str):
+    t = _armed_watchers.get(profile_id)
+    if t is not None and not t.done():
+        return
+    t = asyncio.create_task(_armed_watch(profile_id, any_stock_id))
+    _armed_watchers[profile_id] = t
+    t.add_done_callback(lambda _t, pid=profile_id: _armed_watchers.pop(pid, None)
+                        if _armed_watchers.get(pid) is _t else None)
+
+
+async def _armed_watch(profile_id: str, any_stock_id: str):
+    """One watcher per live client: reads its Dhan order book every 1.5 s while any stock is ARMED.
+    A resting entry leg that is TRADED (even partly) is reported to the engine (BROKER_ENTRIES), which
+    enters on that side next tick → the normal ENTRY flow then cancels the opposite leg (OCO)."""
+    try:
+        while True:
+            await asyncio.sleep(ARMED_POLL_SECS)
+            armed = await asyncio.to_thread(_armed_stocks_sync, profile_id)
+            if not armed:
+                return
+            ctx = await asyncio.to_thread(_load_live_ctx, profile_id, any_stock_id)
+            token = ctx.get("token")
+            if ctx.get("error") or not token:
+                continue
+            try:
+                book = await asyncio.wait_for(get_order_book(token, **(ctx.get("proxy") or {})), 6)
+            except Exception:
+                continue
+            orders = book.get("data") if book.get("success") else None
+            if not isinstance(orders, list):
+                continue
+            by_id = {str(o.get("orderId")): o for o in orders}
+            for st in armed:
+                if st["id"] in BROKER_ENTRIES:
+                    continue
+                for side, oid in st["legs"]:
+                    o = by_id.get(oid)
+                    if not o:
+                        continue
+                    n = normalize_order(o)
+                    if n["status"] == "EXECUTED" or int(n.get("filled_qty") or 0) > 0:
+                        BROKER_ENTRIES[st["id"]] = (side, float(n.get("executed_price") or 0))
+                        print(f"[live] armed watcher: {st['symbol']} {side} entry order {oid} filled at Dhan")
+                        break
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"[live] armed watcher {profile_id[:8]} error: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+
 
 async def _confirm_entry_fill(it: OrderIntent, token: str, proxy: dict, order_id: str) -> Optional[dict]:
     """A MARKET entry that Dhan has not reported as TRADED yet: poll a while longer; still nothing →
@@ -1067,6 +1189,12 @@ async def _trail_protective(it: OrderIntent, ctx: dict, token: str, proxy: dict)
     """Trailing SL moved → modify the protective stop's trigger at Dhan."""
     if ctx.get("live_status") != "ENTRY_OK":
         return
+    cur = float(ctx.get("entry_price") or 0)
+    if it.signal_price and cur and abs(it.signal_price - cur) > 1e-6:
+        # computed by a tick that read the trade BEFORE its entry was moved to the Dhan fill — stale.
+        # (NH / MAHABANK 21-Dec: the fill-based stop was dragged back to the signal-based level.)
+        _sl_sent.pop(it.stock_id, None)              # the next (fresh) tick re-sends the right level
+        return
     oid = ctx.get("buy_oid") if it.side == "BUY" else ctx.get("sell_oid")
     if not oid:
         return
@@ -1289,6 +1417,8 @@ async def _arm_one(c: dict, ltp: Optional[float]):
             lines.append(f"[{engine._stamp()}] LIVE {c['symbol']}: {side} resting order refused "
                          f"({res.get('message')}) — MARKET on trigger")
     await asyncio.to_thread(_arm_record_sync, c, placed, lines)
+    if placed:
+        _ensure_armed_watch(c["profile_id"], c["stock_id"])
 
 
 async def _arm_all(stock_ids: list[str]):
@@ -1384,9 +1514,13 @@ def _sweep_targets_sync(final: bool) -> dict:
                     busy = (now - when).total_seconds() < SWEEP_SETTLE_SECS
             if not final and _stock_lock(s.id).locked():
                 busy = True
+            # entry already done (or finished) → its resting ENTRY orders are orphans even while the trade runs
+            arm_orphans = s.live_status in ("ENTRY_OK", "EXIT_OK", "EXIT_FAILED", "ENTRY_FAILED", "DISARMED") \
+                and s.id not in _entry_tasks
             if busy:
                 p["active_sids"].add(sid)
             p["stocks"].append({"id": s.id, "run_id": s.run_id, "symbol": s.symbol, "sid": sid,
+                                "arm_orphans": arm_orphans,
                                 "oids": {str(x) for x in (s.buy_order_id, s.sell_order_id) if x}})
         return {k: v for k, v in out.items() if v["stocks"]}
     finally:
@@ -1457,7 +1591,9 @@ async def _sweep_profile(pid: str, info: dict, final: bool):
             if _map_status(o.get("orderStatus", "")) != "PENDING":
                 continue
             st = match(o)
-            if st and st["sid"] not in active:
+            corr = str(o.get("correlationId") or "")
+            is_arm = len(corr) >= 23 and corr[22] == "A"
+            if st and (st["sid"] not in active or (is_arm and st.get("arm_orphans"))):
                 leftover.append((o, st))
             elif not st and str(o.get("securityId")) in by_sid and str(o.get("securityId")) not in active:
                 foreign.append(o)
