@@ -50,6 +50,11 @@ class OrderIntent:
 # (live.py OCO watcher writes it; the engine books the exit on its next tick)
 BROKER_EXITS: dict = {}
 
+# stock_id → (side, avg fill) for a resting ENTRY order that filled at Dhan before the engine's LTP
+# showed the trigger (a spike between ticks). live.py's armed watcher writes it; the engine enters on
+# that side at its next tick — the exchange fill is the truth, not our sampled LTP.
+BROKER_ENTRIES: dict = {}
+
 
 def dispatch(intents: list[OrderIntent]):
     """Send each intent down its client's route. Never blocks: live orders run in background tasks."""
