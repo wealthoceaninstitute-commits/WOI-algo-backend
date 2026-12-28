@@ -9,13 +9,14 @@ from app.core.database import create_tables, EngineSessionLocal
 from app.core.engine_lock import acquire_engine_lock, run_engine_requested
 from app.core.bootstrap import create_master_if_needed
 from app.routers import auth, clients, credentials, trading, algo, market
-from app.routers import master_account, universe, algo_stats
+from app.routers import master_account, universe, algo_stats, renko_admin
 from app.services.token_manager import scheduled_morning_refresh
 from app.services.algo_engine import (
     run_daily_algo, cleanup_old_snapshots, engine_watchdog, catchup_run_if_needed,
 )
 from app.services.scrip_downloader import download_and_update
 from app.services.token_manager import token_keeper
+from app.services.renko_engine import renko_scheduler
 
 settings = get_settings()
 _client_token_task = None
@@ -143,6 +144,7 @@ def start_engine_tasks() -> list:
         asyncio.create_task(catchup_run_if_needed()),
         asyncio.create_task(token_keeper(EngineSessionLocal)),
         asyncio.create_task(algo_start_guard()),
+        asyncio.create_task(renko_scheduler()),
     ]
     print("[engine] Tasks started — morning scheduler (8:00 cleanup+scrip+tokens, 8:45 algo), "
           "resume, watchdog, catch-up, token keeper, start guard")
@@ -219,6 +221,7 @@ app.include_router(master_account.router)
 app.include_router(universe.router)
 app.include_router(algo_stats.router)
 app.include_router(market.router)
+app.include_router(renko_admin.router)
 
 # ── Market Watch (candle verification tool) ───────────────────────────────────
 from app.routers.market_watch import router as market_watch_router
