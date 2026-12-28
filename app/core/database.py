@@ -37,6 +37,7 @@ def create_tables():
         AlgoStrategy, AlgoRun, AlgoStock,
     )
     from app.models.master_account import MasterDataAccount  # noqa
+    from app.models.renko import RenkoConfig, RenkoRun, RenkoTrade  # noqa
     from app.models.scrip_master import (                    # noqa
         ScripMaster, StockUniverse, UniverseStock,
     )
