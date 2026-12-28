@@ -361,7 +361,36 @@ async def angel_fetch_candle(
     ]
 
 
+_first_candles: dict = {}        # (date, security_id) → 9:15 candle
+_first_candle_locks: dict = {}   # (date, security_id) → asyncio.Lock
+
+
 async def angel_fetch_first_candle(
+    jwt_token: str,
+    api_key: str,
+    client_id: str,
+    security_id: str,
+    max_attempts: int = 45,
+    retry_delay: float = 1.0,
+) -> Optional[dict]:
+    """
+    9:15 candle, fetched once per stock per day and shared by every strategy:
+    a second caller waits for the first fetch instead of calling Angel again.
+    """
+    ist = timezone(timedelta(hours=5, minutes=30))
+    key = (datetime.now(ist).date(), str(security_id))
+    lock = _first_candle_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        if key not in _first_candles:
+            candle = await _poll_first_candle(jwt_token, api_key, client_id, security_id,
+                                              max_attempts, retry_delay)
+            if not candle:
+                return None
+            _first_candles[key] = candle
+        return _first_candles[key]
+
+
+async def _poll_first_candle(
     jwt_token: str,
     api_key: str,
     client_id: str,
